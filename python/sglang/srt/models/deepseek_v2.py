@@ -27,6 +27,8 @@ from torch import nn
 from tqdm import tqdm
 from transformers import PretrainedConfig
 
+import nvtx
+
 from sglang.srt.distributed import (
     get_tensor_model_parallel_world_size,
     parallel_state,
@@ -201,6 +203,7 @@ class DeepseekV2MLP(nn.Module):
         self.act_fn = SiluAndMul()
 
     def forward(self, x, forward_batch=None, can_fuse_mlp_allreduce=False):
+      with nvtx.annotate("MLP/dense_mlp", domain="SGL", category="COMP", color="blue"):
         if (self.tp_size == 1) and x.shape[0] == 0:
             return x
 
@@ -537,7 +540,8 @@ class DeepseekV2MoE(nn.Module):
     ) -> torch.Tensor:
         forward_mode = forward_batch.forward_mode
         shared_output = None
-        if is_non_idle_and_non_empty(forward_mode, hidden_states):
+        with nvtx.annotate("MOE/router", domain="SGL", category="COMP", color="blue"):
+          if is_non_idle_and_non_empty(forward_mode, hidden_states):
             # router_logits: (num_tokens, n_experts)
             router_logits = self.gate(hidden_states)
             shared_output = self._forward_shared_experts(hidden_states)
@@ -557,7 +561,7 @@ class DeepseekV2MoE(nn.Module):
                     layer_id=self.layer_id,
                 ),
             )
-        else:
+          else:
             topk_idx = torch.full(
                 (0, self.top_k), -1, dtype=torch.int, device=hidden_states.device
             )
@@ -581,7 +585,8 @@ class DeepseekV2MoE(nn.Module):
                 topk_weights=topk_weights,
                 forward_batch=forward_batch,
             )
-        final_hidden_states = self.experts(
+        with nvtx.annotate("MOE/experts_ffn", domain="SGL", category="COMP", color="blue"):
+          final_hidden_states = self.experts(
             hidden_states=hidden_states,
             topk_idx=topk_idx,
             topk_weights=topk_weights,
@@ -591,7 +596,7 @@ class DeepseekV2MoE(nn.Module):
             expected_m=expected_m,
             num_recv_tokens_per_expert=num_recv_tokens_per_expert,
             forward_batch=forward_batch,
-        )
+          )
         if self.ep_size > 1:
             final_hidden_states = self.deepep_dispatcher.combine(
                 hidden_states=final_hidden_states,
@@ -1863,17 +1868,18 @@ class DeepseekV2DecoderLayer(nn.Module):
         residual: Optional[torch.Tensor],
         zero_allocator: BumpAllocator,
     ) -> torch.Tensor:
-
+        
         hidden_states, residual = self.layer_communicator.prepare_attn(
             hidden_states, residual, forward_batch
         )
 
-        hidden_states = self.self_attn(
+        with nvtx.annotate(f"ATTN/mla ", domain="SGL", category="COMP", color="orange"):
+          hidden_states = self.self_attn(
             positions=positions,
             hidden_states=hidden_states,
             forward_batch=forward_batch,
             zero_allocator=zero_allocator,
-        )
+          )
 
         hidden_states, residual = self.layer_communicator.prepare_mlp(
             hidden_states, residual, forward_batch

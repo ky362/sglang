@@ -1,5 +1,6 @@
 import logging
 from dataclasses import dataclass
+import nvtx
 
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.quantization import deep_gemm_wrapper
@@ -688,6 +689,7 @@ class DeepEPDispatcher:
         topk_weights: torch.Tensor,
         forward_batch: ForwardBatch,
     ):
+      with nvtx.annotate(f"A2A/dispatch ", domain="SGL", category="COMM", color="green"):
         self._update_stage(_Stage.INITIAL, _Stage.AFTER_DISPATCH_A)
         inner_state = self._get_impl(forward_batch).dispatch_a(
             hidden_states=hidden_states,
@@ -697,6 +699,7 @@ class DeepEPDispatcher:
         self._dispatch_intermediate_state = forward_batch, inner_state
 
     def dispatch_b(self):
+      with nvtx.annotate(f"A2A/dispatch ", domain="SGL", category="COMM", color="green"):
         self._update_stage(_Stage.AFTER_DISPATCH_A, _Stage.AFTER_DISPATCH_B)
         forward_batch, inner_state = self._dispatch_intermediate_state
         del self._dispatch_intermediate_state
@@ -714,6 +717,7 @@ class DeepEPDispatcher:
         topk_weights: torch.Tensor,
         forward_batch: ForwardBatch,
     ):
+      with nvtx.annotate(f"A2A/combine ", domain="SGL", category="COMM", color="green"):
         self._update_stage(_Stage.AFTER_DISPATCH_B, _Stage.AFTER_COMBINE_A)
         inner_state = self._get_impl(forward_batch).combine_a(
             hidden_states=hidden_states,
@@ -723,6 +727,7 @@ class DeepEPDispatcher:
         self._combine_intermediate_state = forward_batch, inner_state
 
     def combine_b(self):
+      with nvtx.annotate(f"A2A/combine ", domain="SGL", category="COMM", color="green"):
         self._update_stage(_Stage.AFTER_COMBINE_A, _Stage.INITIAL)
         forward_batch, inner_state = self._combine_intermediate_state
         del self._combine_intermediate_state

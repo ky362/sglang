@@ -18,6 +18,7 @@ from functools import partial
 from typing import Dict, Optional
 
 import torch.distributed
+import nvtx
 
 from sglang.srt.distributed import (
     get_tensor_model_parallel_world_size,
@@ -192,12 +193,14 @@ class LayerCommunicator:
                 and hasattr(hidden_states, "_sglang_needs_allreduce_fusion")
                 and hidden_states._sglang_needs_allreduce_fusion
             ):
+              with nvtx.annotate("ATTN/ar_ln_fused", domain="SGL", category="COMM", color="orange"):
                 hidden_states, residual = (
                     self.input_layernorm.forward_with_allreduce_fusion(
                         hidden_states, residual
                     )
                 )
             else:
+              with nvtx.annotate("ATTN/layer_norm", domain="SGL", category="COMP", color="orange"):
                 if residual is None:
                     residual = hidden_states
                     hidden_states = self.input_layernorm(hidden_states)
@@ -305,6 +308,7 @@ class CommunicateSimpleFn:
         forward_batch: ForwardBatch,
         context: CommunicateContext,
     ) -> torch.Tensor:
+      with nvtx.annotate("ATTN/attn_tp_all_gather", domain="SGL", category="COMM", color="orange"):
         hidden_states, local_hidden_states = (
             forward_batch.gathered_buffer[: forward_batch.input_ids.shape[0]],
             hidden_states,
@@ -380,6 +384,7 @@ class CommunicateWithAllReduceAndLayerNormFn:
     ):
         # TODO move these `if shape != 0` into LayerNorm itself
         if hidden_states.shape[0] != 0:
+          with nvtx.annotate("ATTN/layer_norm", domain="SGL", category="COMP", color="orange"):
             hidden_states, residual = layernorm(hidden_states, residual)
         return hidden_states, residual
 
@@ -394,6 +399,7 @@ class CommunicateWithAllReduceAndLayerNormFn:
         residual_input_mode,
     ):
         if residual_input_mode == ScatterMode.SCATTERED and context.attn_tp_size > 1:
+          with nvtx.annotate("ATTN/attn_tp_all_gather", domain="SGL", category="COMM", color="orange"):
             residual, local_residual = (
                 forward_batch.gathered_buffer[
                     : forward_batch.input_ids.shape[0]
@@ -404,14 +410,17 @@ class CommunicateWithAllReduceAndLayerNormFn:
                 list(residual.tensor_split(context.attn_tp_size)), local_residual
             )
         if context.attn_dp_size != 1:
+          with nvtx.annotate("ATTN/residual", domain="SGL", category="COMP", color="orange"):
             if context.attn_tp_rank == 0:
                 hidden_states += residual
+          with nvtx.annotate("ATTN/gather_scatter", domain="SGL", category="COMM", color="orange"):
             hidden_states, local_hidden_states = (
                 forward_batch.gathered_buffer,
                 hidden_states,
             )
             dp_gather_partial(hidden_states, local_hidden_states, forward_batch)
             dp_scatter(residual, hidden_states, forward_batch)
+          with nvtx.annotate("ATTN/layer_norm", domain="SGL", category="COMP", color="orange"):
             if hidden_states.shape[0] != 0:
                 hidden_states = layernorm(hidden_states)
         else:
@@ -424,11 +433,14 @@ class CommunicateWithAllReduceAndLayerNormFn:
                 and global_server_args_dict["enable_flashinfer_allreduce_fusion"]
                 and hidden_states.shape[0] <= 128
             ):
+              with nvtx.annotate("ATTN/all_reduce", domain="SGL", category="COMM", color="orange"):
                 hidden_states, residual = layernorm.forward_with_allreduce_fusion(
                     hidden_states, residual
                 )
             else:
+              with nvtx.annotate("ATTN/all_reduce", domain="SGL", category="COMM", color="orange"):
                 hidden_states = tensor_model_parallel_all_reduce(hidden_states)
+              with nvtx.annotate("ATTN/laer_norm", domain="SGL", category="COMP", color="orange"):
                 hidden_states, residual = layernorm(hidden_states, residual)
         return hidden_states, residual
 
@@ -444,10 +456,12 @@ class CommunicateWithAllReduceAndLayerNormFn:
     ):
         tensor_list = list(hidden_states.tensor_split(context.attn_tp_size))
         hidden_states = tensor_list[context.attn_tp_rank]
-        attn_tp_reduce_scatter(hidden_states, tensor_list)
+        with nvtx.annotate("ATTN/tp_reduce_scatter", domain="SGL", category="COMM", color="orange"):
+            attn_tp_reduce_scatter(hidden_states, tensor_list)
         if residual_input_mode == ScatterMode.TP_ATTN_FULL:
             residual = residual.tensor_split(context.attn_tp_size)[context.attn_tp_rank]
         if hidden_states.shape[0] != 0:
+          with nvtx.annotate("ATTN/layer_norm", domain="SGL", category="COMP", color="orange"):
             hidden_states, residual = layernorm(hidden_states, residual)
         return hidden_states, residual
 
@@ -527,6 +541,7 @@ class CommunicateSummableTensorPairFn:
         # TODO(ch-wan): use reduce-scatter in MLP to avoid this scatter
         # important: forward batch.gathered_buffer is used both after scatter and after gather.
         # be careful about this!
+      with nvtx.annotate("POST/dp_scatter", domain="SGL", category="COMM", color="orange"):
         hidden_states, global_hidden_states = (
             forward_batch.gathered_buffer[: forward_batch.input_ids.shape[0]],
             hidden_states,
@@ -541,6 +556,7 @@ class CommunicateSummableTensorPairFn:
         forward_batch: ForwardBatch,
         context: CommunicateContext,
     ):
+      with nvtx.annotate("POST/tp_all_gather", domain="SGL", category="COMM", color="orange"):
         hidden_states += residual
         residual = None
         hidden_states, local_hidden_states = (
@@ -560,6 +576,7 @@ class CommunicateSummableTensorPairFn:
         forward_batch: ForwardBatch,
         context: CommunicateContext,
     ):
+      with nvtx.annotate("POST/scatter", domain="SGL", category="COMM", color="orange"):
         assert residual is None, "not yet handled residual!=None"
         tensor_list = list(hidden_states.tensor_split(context.attn_tp_size))
         hidden_states = tensor_list[context.attn_tp_rank]
